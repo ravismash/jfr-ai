@@ -87,7 +87,11 @@ public final class JfrAiReport {
         List<RecordedEvent> gc = new ArrayList<>();
         List<RecordedEvent> perThread = new ArrayList<>();
         List<RecordedEvent> http = new ArrayList<>();
-        for (RecordedEvent e : RecordingFile.readAllEvents(recording)) {
+        // Read one event at a time and keep only the few kinds the report needs: a production
+        // recording with the profile settings holds millions of events and does not fit in a small heap.
+        try (RecordingFile file = new RecordingFile(recording)) {
+          while (file.hasMoreEvents()) {
+            RecordedEvent e = file.readEvent();
             String n = e.getEventType().getName();
             if (n.equals(AiChatEvent.NAME) || n.equals(AiToolCallEvent.NAME) || n.equals(AiInvocationEvent.NAME)) {
                 if (e.getDuration().compareTo(slow) >= 0) ai.add(e);
@@ -104,6 +108,7 @@ public final class JfrAiReport {
             } else if (n.equals(SYS_PROP) && "jdk.virtualThreadScheduler.parallelism".equals(e.getString("key"))) {
                 try { parallelismProp = Integer.parseInt(e.getString("value").trim()); } catch (NumberFormatException ignored) { }
             }
+          }
         }
         if (jdkFeature == 0) jdkFeature = Runtime.version().feature();
         // JDK 24+ (JEP 491): a virtual thread waiting to enter a monitor unmounts, so only real pinning holds a carrier.
