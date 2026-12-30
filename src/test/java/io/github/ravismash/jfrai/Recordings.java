@@ -18,6 +18,7 @@ final class Recordings {
         r.enable(AiToolCallEvent.NAME);
         r.enable(AiGuardrailEvent.NAME);
         r.enable(AiInvocationEvent.NAME);
+        r.enable(AiHttpEvent.NAME);
         r.enable(JfrAiReport.GC_PAUSE).withThreshold(Duration.ZERO);
         r.enable(JfrAiReport.PINNED).withThreshold(Duration.ZERO);
         r.enable(JfrAiReport.MONITOR).withThreshold(Duration.ofMillis(1));

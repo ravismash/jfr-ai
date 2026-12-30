@@ -15,7 +15,10 @@ import java.util.Locale;
 
 /**
  * Reads a .jfr file and explains slow AI calls with what the JVM was doing at the same time:
- * stop-the-world GC pauses, virtual thread pinning and lock waits on the calling thread.
+ * stop-the-world GC pauses, virtual thread pinning and lock waits on the calling thread. When the
+ * model's HTTP client is wrapped with {@link JfrHttpClientBuilder}, it also splits the call into
+ * time waiting on the provider (and, where the provider reports it, model time versus network time)
+ * and time spent outside HTTP in the JVM.
  *
  * <pre>java -cp jfr-ai.jar io.github.ravismash.jfrai.JfrAiReport recording.jfr [slowMillis]</pre>
  */
@@ -30,7 +33,32 @@ public final class JfrAiReport {
 
     /** One AI event that took at least the slow threshold, with JVM time that overlapped it. */
     public record SlowCall(String type, String name, String thread, Instant start, Duration duration,
-                           Duration gcPause, Duration pinned, Duration lockWait, Duration carrierStarved) {
+                           Duration gcPause, Duration pinned, Duration lockWait, Duration carrierStarved,
+                           Duration http, Duration providerProcessing) {
+
+        /** True when an HTTP exchange was recorded inside this call. */
+        public boolean hasHttp() {
+            return !http.isZero();
+        }
+
+        /** True when the provider reported its own processing time for the exchanges in this call. */
+        public boolean hasProviderProcessing() {
+            return providerProcessing.toNanos() >= 0;
+        }
+
+        /** HTTP time the provider did not account for: network, TLS, queueing at the provider's edge. Zero if unknown. */
+        public Duration network() {
+            if (!hasHttp() || !hasProviderProcessing()) return Duration.ZERO;
+            Duration n = http.minus(providerProcessing);
+            return n.isNegative() ? Duration.ZERO : n;
+        }
+
+        /** Time in the call outside any HTTP exchange: client-side work, listeners, parsing, GC, scheduling. */
+        public Duration outsideHttp() {
+            if (!hasHttp()) return Duration.ZERO;
+            Duration o = duration.minus(http);
+            return o.isNegative() ? Duration.ZERO : o;
+        }
 
         /** Share of the call explained by GC, pinning and lock waits, capped at 100%. */
         public double jvmShare() {
@@ -58,10 +86,13 @@ public final class JfrAiReport {
         List<RecordedEvent> ai = new ArrayList<>();
         List<RecordedEvent> gc = new ArrayList<>();
         List<RecordedEvent> perThread = new ArrayList<>();
+        List<RecordedEvent> http = new ArrayList<>();
         for (RecordedEvent e : RecordingFile.readAllEvents(recording)) {
             String n = e.getEventType().getName();
             if (n.equals(AiChatEvent.NAME) || n.equals(AiToolCallEvent.NAME) || n.equals(AiInvocationEvent.NAME)) {
                 if (e.getDuration().compareTo(slow) >= 0) ai.add(e);
+            } else if (n.equals(AiHttpEvent.NAME)) {
+                http.add(e);
             } else if (n.equals(GC_PAUSE)) {
                 gc.add(e);
             } else if (n.equals(PINNED) || n.equals(MONITOR)) {
@@ -91,13 +122,31 @@ public final class JfrAiReport {
                 long o = overlap(s, end, t.getStartTime(), t.getEndTime());
                 if (t.getEventType().getName().equals(PINNED)) pinnedNanos += o; else lockNanos += o;
             }
+            long httpNanos = 0;
+            long providerNanos = 0;
+            boolean providerKnown = false;
+            for (RecordedEvent h : http) {
+                if (!sameThread(call.getThread(), h.getThread())) continue;
+                long o = overlap(s, end, h.getStartTime(), h.getEndTime());
+                if (o == 0) continue;
+                httpNanos += o;
+                long processingMs = h.getLong("providerProcessing");
+                long total = h.getDuration().toNanos();
+                if (processingMs >= 0 && total > 0) {
+                    providerKnown = true;
+                    // Count only the share of the provider's time that falls inside this call.
+                    long processing = Math.min(total, processingMs * 1_000_000L);
+                    providerNanos += (long) ((double) processing * o / total);
+                }
+            }
             long starved = 0;
             if (call.getThread() != null && call.getThread().isVirtual()) {
                 starved = allCarriersPinned(call, perThread, carrierCount, monitorWaitHoldsCarrier);
             }
             out.add(new SlowCall(type(call), name(call), threadName(call.getThread()), s, call.getDuration(),
                     Duration.ofNanos(gcNanos), Duration.ofNanos(pinnedNanos), Duration.ofNanos(lockNanos),
-                    Duration.ofNanos(starved)));
+                    Duration.ofNanos(starved), Duration.ofNanos(httpNanos),
+                    providerKnown ? Duration.ofNanos(providerNanos) : Duration.ofNanos(-1)));
         }
         out.sort(Comparator.comparing(SlowCall::start));
         return out;
@@ -111,6 +160,14 @@ public final class JfrAiReport {
                     "%-10s %-22s %6d ms | gc-pause %4d | own-pinned %4d | lock-wait %4d | no-free-carrier %5d | jvm %3.0f%% [%s]%n",
                     c.type(), shorten(c.name(), 22), c.duration().toMillis(), c.gcPause().toMillis(), c.pinned().toMillis(),
                     c.lockWait().toMillis(), c.carrierStarved().toMillis(), c.jvmShare() * 100, c.thread()));
+            if (c.hasHttp()) {
+                sb.append(String.format(Locale.ROOT, "%-10s %-22s %6s    | http %5d", "", "", "", c.http().toMillis()));
+                if (c.hasProviderProcessing()) {
+                    sb.append(String.format(Locale.ROOT, " = provider %5d + network %5d",
+                            c.providerProcessing().toMillis(), c.network().toMillis()));
+                }
+                sb.append(String.format(Locale.ROOT, " | outside-http %5d%n", c.outsideHttp().toMillis()));
+            }
         }
         return sb.toString();
     }

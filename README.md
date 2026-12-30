@@ -19,6 +19,7 @@ why. JFR can.
 ```java
 ChatModel model = OpenAiChatModel.builder()
         // ...
+        .httpClientBuilder(new JfrHttpClientBuilder())   // optional: splits provider vs network vs JVM time
         .listeners(List.of(new JfrChatModelListener()))
         .build();
 
@@ -45,6 +46,7 @@ Or open `app.jfr` in JDK Mission Control. The events are under the **AI** catego
 | `ai.ChatCall` | provider, requested/response model, messages, prompt chars, tools offered, input/output tokens, finish reason, tool calls requested, answer chars, error type | request to response |
 | `ai.ToolCall` | tool, call id, argument/result chars, failed, error type | real duration when the tool is wrapped with `JfrToolExecutor`, else instant |
 | `ai.Guardrail` | guardrail, input/output, result, failures, guardrail's own duration | instant |
+| `ai.HttpExchange` | method, host, path (never the query string), status, request/response chars, provider processing time from `openai-processing-ms`, streaming: events and time to first event | request sent to response done (only with `JfrHttpClientBuilder`) |
 | `ai.Invocation` | service, method, outcome (completed/error/cancelled), parent id | whole AI service call |
 
 All events carry the LangChain4j invocation id, so one request can be followed across model calls,
@@ -63,6 +65,21 @@ For each AI event slower than the threshold it adds up the JVM time that overlap
 - **lock-wait**: the calling thread waited to enter a monitor (`jdk.JavaMonitorEnter`)
 - **no-free-carrier**: other virtual threads held every carrier thread, so this one couldn't run.
   This is an upper bound on the delay: part of it can overlap time the call spent waiting on the network anyway.
+
+When the model's HTTP client is wrapped with `JfrHttpClientBuilder`, each slow call also gets a second line:
+
+```
+chat       gpt-test                  398 ms | gc-pause    1 | own-pinned    0 | lock-wait    0 | no-free-carrier     0 | jvm   0% [main]
+                                            | http   350 = provider   220 + network   130 | outside-http    47
+```
+
+- **http**: time inside HTTP exchanges with the provider, on the calling thread
+- **provider**: the time the provider says it spent (`openai-processing-ms`; other headers can be set with
+  `processingHeaders(...)`). Shown only when the provider sends it
+- **network**: http minus provider, so everything the provider didn't count: network, TLS, and queueing in front of the model
+- **outside-http**: the rest of the call, spent in the JVM: request building, response parsing, listeners, GC, scheduling
+
+That output is from `OpenAiEndToEndTest`: the real `OpenAiChatModel` and JDK HTTP client against a local server.
 
 Demo output (the fake model always answers in 250 ms; a tool reads a cache under `synchronized`;
 a batch job causes GC; 12 requests on virtual threads, 4 carriers, JDK 21):
@@ -83,7 +100,11 @@ Run it yourself: `Demo` in the tests.
   the recording: before 24 a virtual thread waiting to enter a monitor also counts as holding a carrier,
   from 24 on it doesn't. The demo's no-free-carrier number comes from `synchronized`, so it shows on JDK 21-23 only.
   GC pause and lock-wait apply on every JDK.
-- Streaming models use the same listener, but that path isn't tested yet.
+- Streaming models use the same listener, but that path isn't tested yet. `ai.HttpExchange` records streaming
+  exchanges with time to first event, but the report only attributes HTTP time on the calling thread, which
+  fits blocking calls; a stream finished on another thread isn't counted in the breakdown yet.
+- Only `openai-processing-ms` is read by default. Providers that send no processing-time header get http and
+  outside-http, but no provider/network split.
 - Recording needs the AI events enabled. They are on by default, and `jfr configure` or a custom `.jfc` file can turn them off.
 
 ## Build
