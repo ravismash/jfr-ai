@@ -12,4 +12,7 @@ final class Pinning {
     static final class InitA { static { FakeChatModel.sleep(millis); } static void touch() {} }
     static final class InitB { static { FakeChatModel.sleep(millis); } static void touch() {} }
     static final class InitC { static { FakeChatModel.sleep(millis); } static void touch() {} }
+    static final class InitD { static { FakeChatModel.sleep(millis); } static void touch() {} }
+    static final class InitE { static { FakeChatModel.sleep(millis); } static void touch() {} }
+    static final class InitF { static { FakeChatModel.sleep(millis); } static void touch() {} }
 }

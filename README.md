@@ -64,10 +64,18 @@ For each AI event slower than the threshold it adds up the JVM time that overlap
   inside the call's HTTP exchange isn't counted: the thread was only waiting for the provider, so the pause
   didn't slow it. A pause that ends after the reply arrived can still delay the call a little; that part shows
   up as network time.
-- **own-pinned**: the calling virtual thread was pinned (`jdk.VirtualThreadPinned`)
+- **own-pinned**: the calling virtual thread was pinned (`jdk.VirtualThreadPinned`). Same rule as gc-pause:
+  with `JfrHttpClientBuilder`, pinning while the thread waits for the reply isn't counted. It can still slow
+  other calls, and shows up there as no-free-carrier.
 - **lock-wait**: the calling thread waited to enter a monitor (`jdk.JavaMonitorEnter`)
 - **no-free-carrier**: other virtual threads held every carrier thread, so this one couldn't run.
-  This is an upper bound on the delay: part of it can overlap time the call spent waiting on the network anyway.
+  With `JfrHttpClientBuilder`, time inside the call's HTTP exchange isn't counted: a thread waiting for a reply
+  isn't ready to run, so it can't be starved. A delay right after the reply arrives shows up as network time.
+  Without the HTTP wrapper the report can't tell waiting from starving, so this column is an upper bound.
+
+With `JfrHttpClientBuilder`, gc-pause, own-pinned, lock-wait and no-free-carrier all fall outside the HTTP
+exchange, so each one is at most outside-http. They can overlap each other (a GC pause while all carriers
+are pinned counts in both), so their sum can still be larger than outside-http.
 
 When the model's HTTP client is wrapped with `JfrHttpClientBuilder`, each slow call also gets a second line:
 

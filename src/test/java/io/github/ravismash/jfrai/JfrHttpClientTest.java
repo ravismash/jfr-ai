@@ -149,6 +149,89 @@ class JfrHttpClientTest {
         assertTrue(c.gcPause().compareTo(c.outsideHttp()) <= 0, "GC can only explain time outside HTTP");
     }
 
+    /** A model that sends one HTTP request, then runs {@code afterReply} as its client-side work. */
+    static final class PhasedChatModel implements ChatModel {
+        private final HttpClient http;
+        private final Runnable afterReply;
+        private final List<ChatModelListener> listeners = List.of(new JfrChatModelListener());
+
+        PhasedChatModel(HttpClient http, Runnable afterReply) {
+            this.http = http;
+            this.afterReply = afterReply;
+        }
+
+        @Override
+        public ChatResponse doChat(ChatRequest request) {
+            http.execute(request());
+            afterReply.run();
+            return ChatResponse.builder().aiMessage(AiMessage.from("ok")).modelName("phased-model-1").build();
+        }
+
+        @Override public List<ChatModelListener> listeners() { return listeners; }
+        @Override public ModelProvider provider() { return ModelProvider.OTHER; }
+    }
+
+    /** Caller on a virtual thread: 400 ms HTTP wait, then 350 ms client-side work. Another thread pins after {@code pinAtMillis}. */
+    private JfrAiReport.SlowCall starvedCall(long pinAtMillis, Runnable pin, String name) throws Exception {
+        ChatModel model = new PhasedChatModel(JfrHttpClient.wrap(new FakeHttpClient(400, 350L)), () -> FakeChatModel.sleep(350));
+        Recording r = Recordings.start();
+        Thread caller = Thread.ofVirtual().name("ai-caller").start(() -> model.chat("hello"));
+        Thread.sleep(pinAtMillis);
+        Thread pinner = Thread.ofVirtual().name("legacy-tool").start(pin);
+        caller.join();
+        pinner.join();
+        Path file = Recordings.stop(r, dir, name);
+        // Pretend there is one carrier, so the other thread's pinning would block this call if it were ready to run.
+        return JfrAiReport.analyze(file, Duration.ofMillis(500), 1).stream()
+                .filter(c -> c.thread().equals("ai-caller")).findFirst().orElseThrow();
+    }
+
+    @Test
+    void carriersPinnedWhileWaitingForTheReplyIsNotStarvation() throws Exception {
+        JfrAiReport.SlowCall c = starvedCall(50, Pinning.InitC::touch, "starve-inside.jfr");
+        assertTrue(c.hasHttp());
+        assertEquals(Duration.ZERO, c.carrierStarved(), "the caller was waiting for the reply, not ready to run");
+    }
+
+    @Test
+    void carriersPinnedDuringClientSideWorkIsStarvation() throws Exception {
+        JfrAiReport.SlowCall c = starvedCall(450, Pinning.InitD::touch, "starve-outside.jfr");
+        assertTrue(c.carrierStarved().compareTo(Duration.ofMillis(200)) >= 0, "starved " + c.carrierStarved());
+        assertTrue(c.carrierStarved().compareTo(c.outsideHttp()) <= 0, "starvation can only explain time outside HTTP");
+    }
+
+    @Test
+    void ownPinningWhileWaitingForTheReplyIsNotCounted() throws Exception {
+        // an HTTP client that blocks inside a class initializer: the caller is pinned for its whole wait
+        HttpClient pinnedClient = JfrHttpClient.wrap(new FakeHttpClient(0, 250L) {
+            @Override
+            public dev.langchain4j.http.client.SuccessfulHttpResponse execute(HttpRequest request) {
+                Pinning.InitE.touch();
+                return super.execute(request);
+            }
+        });
+        ChatModel model = new PhasedChatModel(pinnedClient, () -> FakeChatModel.sleep(250));
+        Recording r = Recordings.start();
+        Thread vt = Thread.ofVirtual().name("ai-caller").start(() -> model.chat("hello"));
+        vt.join();
+        Path file = Recordings.stop(r, dir, "own-inside.jfr");
+        assertFalse(Recordings.read(file, JfrAiReport.PINNED).isEmpty(), "the wait should be pinned");
+        JfrAiReport.SlowCall c = JfrAiReport.analyze(file, Duration.ofMillis(400)).get(0);
+        assertEquals(Duration.ZERO, c.pinned());
+    }
+
+    @Test
+    void ownPinningDuringClientSideWorkIsCounted() throws Exception {
+        ChatModel model = new PhasedChatModel(JfrHttpClient.wrap(new FakeHttpClient(250, 200L)), Pinning.InitF::touch);
+        Recording r = Recordings.start();
+        Thread vt = Thread.ofVirtual().name("ai-caller").start(() -> model.chat("hello"));
+        vt.join();
+        Path file = Recordings.stop(r, dir, "own-outside.jfr");
+        JfrAiReport.SlowCall c = JfrAiReport.analyze(file, Duration.ofMillis(400)).get(0);
+        assertTrue(c.pinned().compareTo(Duration.ofMillis(250)) >= 0, "pinned " + c.pinned());
+        assertTrue(c.pinned().compareTo(c.outsideHttp()) <= 0, "own pinning can only explain time outside HTTP");
+    }
+
     @Test
     void callWithoutWrappedClientHasNoHttpBreakdown() throws Exception {
         FakeChatModel model = new FakeChatModel(250, new JfrChatModelListener());

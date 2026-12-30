@@ -118,13 +118,6 @@ public final class JfrAiReport {
         for (RecordedEvent call : ai) {
             Instant s = call.getStartTime();
             Instant end = call.getEndTime();
-            long pinnedNanos = 0;
-            long lockNanos = 0;
-            for (RecordedEvent t : perThread) {
-                if (!sameThread(call.getThread(), t.getThread())) continue;
-                long o = overlap(s, end, t.getStartTime(), t.getEndTime());
-                if (t.getEventType().getName().equals(PINNED)) pinnedNanos += o; else lockNanos += o;
-            }
             List<Instant[]> httpWaits = new ArrayList<>();
             long httpNanos = 0;
             long providerNanos = 0;
@@ -146,16 +139,23 @@ public final class JfrAiReport {
             }
             // A GC pause while the thread only waits for the provider's reply does not slow the call,
             // so count only the part of each pause that falls outside the call's HTTP exchanges.
+            // The same holds for the caller's own pinning and for carrier starvation: a thread waiting
+            // for a reply is not runnable, so neither can delay it until the reply has arrived.
             long gcNanos = 0;
-            for (RecordedEvent p : gc) {
-                long o = overlap(s, end, p.getStartTime(), p.getEndTime());
-                if (o == 0) continue;
-                for (Instant[] w : httpWaits) o -= overlap(w[0], w[1], p.getStartTime(), p.getEndTime());
-                gcNanos += Math.max(0, o);
+            for (RecordedEvent p : gc) gcNanos += outsideWaits(s, end, p.getStartTime(), p.getEndTime(), httpWaits);
+            long pinnedNanos = 0;
+            long lockNanos = 0;
+            for (RecordedEvent t : perThread) {
+                if (!sameThread(call.getThread(), t.getThread())) continue;
+                if (t.getEventType().getName().equals(PINNED)) {
+                    pinnedNanos += outsideWaits(s, end, t.getStartTime(), t.getEndTime(), httpWaits);
+                } else {
+                    lockNanos += overlap(s, end, t.getStartTime(), t.getEndTime());
+                }
             }
             long starved = 0;
             if (call.getThread() != null && call.getThread().isVirtual()) {
-                starved = allCarriersPinned(call, perThread, carrierCount, monitorWaitHoldsCarrier);
+                starved = allCarriersPinned(call, perThread, carrierCount, monitorWaitHoldsCarrier, httpWaits);
             }
             out.add(new SlowCall(type(call), name(call), threadName(call.getThread()), s, call.getDuration(),
                     Duration.ofNanos(gcNanos), Duration.ofNanos(pinnedNanos), Duration.ofNanos(lockNanos),
@@ -198,10 +198,11 @@ public final class JfrAiReport {
     /**
      * Time inside the call when other virtual threads held every carrier (pinned, or blocked
      * entering a monitor, which also holds the carrier before JDK 24), so this
-     * virtual thread could not be scheduled even when its model answer had arrived.
+     * virtual thread could not be scheduled even when its model answer had arrived. Time inside the
+     * call's HTTP exchanges is left out: the thread was waiting for the reply, not ready to run.
      */
     static long allCarriersPinned(RecordedEvent call, List<RecordedEvent> perThread, int carriers,
-                                  boolean monitorWaitHoldsCarrier) {
+                                  boolean monitorWaitHoldsCarrier, List<Instant[]> httpWaits) {
         List<long[]> edges = new ArrayList<>();
         long s = nanos(call.getStartTime());
         long e = nanos(call.getEndTime());
@@ -223,7 +224,11 @@ public final class JfrAiReport {
         int active = 0;
         long since = 0;
         for (long[] edge : edges) {
-            if (active >= carriers) total += edge[0] - since;
+            if (active >= carriers && edge[0] > since) {
+                Instant from = instant(since);
+                Instant to = instant(edge[0]);
+                total += outsideWaits(from, to, from, to, httpWaits);
+            }
             active += (int) edge[1];
             since = edge[0];
         }
@@ -248,6 +253,20 @@ public final class JfrAiReport {
         int dot = s.lastIndexOf('$');
         String tail = dot >= 0 ? s.substring(dot + 1) : s;
         return tail.length() <= max ? tail : tail.substring(tail.length() - max);
+    }
+
+    /** Overlap of [bStart, bEnd] with the call [aStart, aEnd], minus the parts inside the given waits. */
+    static long outsideWaits(Instant aStart, Instant aEnd, Instant bStart, Instant bEnd, List<Instant[]> waits) {
+        long o = overlap(aStart, aEnd, bStart, bEnd);
+        if (o == 0) return 0;
+        Instant from = later(aStart, bStart);
+        Instant to = earlier(aEnd, bEnd);
+        for (Instant[] w : waits) o -= overlap(from, to, w[0], w[1]);
+        return Math.max(0, o);
+    }
+
+    private static Instant instant(long nanos) {
+        return Instant.ofEpochSecond(Math.floorDiv(nanos, 1_000_000_000L), Math.floorMod(nanos, 1_000_000_000L));
     }
 
     private static Instant later(Instant a, Instant b) {
