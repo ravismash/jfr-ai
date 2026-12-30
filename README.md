@@ -78,7 +78,11 @@ Run it yourself: `Demo` in the tests.
 
 - LangChain4j only (1.25.1). Spring AI and Quarkus LangChain4j adapters are next.
 - Tool calls have a duration only when wrapped with `JfrToolExecutor`; LangChain4j's `ToolExecutedEvent` has no start time.
-- JDK 24+ (JEP 491) no longer pins virtual threads in `synchronized`, so own-pinned and no-free-carrier matter mostly on JDK 21-23. GC pause and lock-wait apply on every JDK.
+- JDK 24+ (JEP 491) no longer pins virtual threads in `synchronized`. Pinning still happens in native
+  frames and class initializers, and the report counts those on every JDK. It reads the JDK version from
+  the recording: before 24 a virtual thread waiting to enter a monitor also counts as holding a carrier,
+  from 24 on it doesn't. The demo's no-free-carrier number comes from `synchronized`, so it shows on JDK 21-23 only.
+  GC pause and lock-wait apply on every JDK.
 - Streaming models use the same listener, but that path isn't tested yet.
 - Recording needs the AI events enabled. They are on by default, and `jfr configure` or a custom `.jfc` file can turn them off.
 

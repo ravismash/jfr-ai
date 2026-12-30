@@ -2,6 +2,8 @@ package io.github.ravismash.jfrai;
 
 import jdk.jfr.Recording;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledForJreRange;
+import org.junit.jupiter.api.condition.JRE;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
@@ -18,7 +20,8 @@ class JfrAiReportTest {
     private final Object lock = new Object();
 
     @Test
-    void pinnedVirtualThreadIsBlamedForTheSlowCall() throws Exception {
+    @EnabledForJreRange(max = JRE.JAVA_23) // JEP 491: synchronized no longer pins from JDK 24
+    void synchronizedPinsTheCallerBeforeJdk24() throws Exception {
         FakeChatModel model = new FakeChatModel(300, new JfrChatModelListener());
         Recording r = Recordings.start();
         Thread vt = Thread.ofVirtual().name("ai-caller").start(() -> {
@@ -62,17 +65,31 @@ class JfrAiReportTest {
     }
 
     @Test
+    void blockingClassInitializerPinsTheCallerOnEveryJdk() throws Exception {
+        FakeChatModel model = new FakeChatModel(50, new JfrChatModelListener());
+        Recording r = Recordings.start();
+        Thread vt = Thread.ofVirtual().name("ai-caller").start(() -> {
+            model.chat("hello");          // a model call that lazily loads a slow static client
+            Pinning.InitA.touch();
+        });
+        vt.join();
+        Path file = Recordings.stop(r, dir, "clinit.jfr");
+        // the chat call itself is fast; check the pinning is seen on the caller thread
+        assertTrue(Recordings.read(file, JfrAiReport.PINNED).stream()
+                .anyMatch(e -> e.getDuration().compareTo(Duration.ofMillis(250)) >= 0), "pinned event expected");
+    }
+
+    @Test
     void callWaitingWhileOthersHoldAllCarriersIsCountedAsNoFreeCarrier() throws Exception {
         FakeChatModel model = new FakeChatModel(400, new JfrChatModelListener());
         Recording r = Recordings.start();
         CountDownLatch pinnedStarted = new CountDownLatch(1);
         Thread pinner = Thread.ofVirtual().name("legacy-tool").start(() -> {
-            synchronized (lock) {
-                pinnedStarted.countDown();
-                FakeChatModel.sleep(300);
-            }
+            pinnedStarted.countDown();
+            Pinning.InitB.touch(); // blocks 300 ms in a class initializer: pinned on every JDK
         });
         pinnedStarted.await();
+        Thread.sleep(20);
         Thread caller = Thread.ofVirtual().name("ai-caller").start(() -> model.chat("hello"));
         pinner.join();
         caller.join();
@@ -95,6 +112,42 @@ class JfrAiReportTest {
         model.chat("hello");
         Path file = Recordings.stop(r, dir, "fast.jfr");
         assertTrue(JfrAiReport.analyze(file, Duration.ofMillis(200)).isEmpty());
+    }
+
+    @Test
+    void jdkFeatureParsing() {
+        assertEquals(21, JfrAiReport.feature("OpenJDK 64-Bit Server VM (21.0.13.1+2-1-24.04.1-Ubuntu) for linux-amd64 JRE (21.0.13.1+2-1-24.04.1-Ubuntu)"));
+        assertEquals(24, JfrAiReport.feature("OpenJDK 64-Bit Server VM (24.0.1+9-30) for bsd-aarch64 JRE (24.0.1+9-30)"));
+        assertEquals(25, JfrAiReport.feature("25+36"));
+        assertEquals(0, JfrAiReport.feature(null));
+    }
+
+    @Test
+    void monitorWaitHoldsACarrierOnlyBeforeJdk24() throws Exception {
+        FakeChatModel model = new FakeChatModel(400, new JfrChatModelListener());
+        Recording r = Recordings.start();
+        CountDownLatch locked = new CountDownLatch(1);
+        Thread holder = new Thread(() -> {          // platform thread: holds the lock, never a carrier
+            synchronized (lock) {
+                locked.countDown();
+                FakeChatModel.sleep(350);
+            }
+        }, "lock-holder");
+        holder.start();
+        locked.await();
+        Thread waiter = Thread.ofVirtual().name("waiter").start(() -> { synchronized (lock) { } });
+        Thread caller = Thread.ofVirtual().name("ai-caller").start(() -> model.chat("hello"));
+        holder.join();
+        waiter.join();
+        caller.join();
+        Path file = Recordings.stop(r, dir, "monitor.jfr");
+
+        JfrAiReport.SlowCall c = JfrAiReport.analyze(file, Duration.ofMillis(300), 1).get(0);
+        if (Runtime.version().feature() < 24) {
+            assertTrue(c.carrierStarved().compareTo(Duration.ofMillis(200)) >= 0, "JDK < 24: waiter holds the carrier, got " + c.carrierStarved());
+        } else {
+            assertEquals(Duration.ZERO, c.carrierStarved(), "JDK 24+: waiter unmounts");
+        }
     }
 
     @Test

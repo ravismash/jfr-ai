@@ -23,6 +23,7 @@ final class Recordings {
         r.enable(JfrAiReport.MONITOR).withThreshold(Duration.ofMillis(1));
         r.enable(JfrAiReport.CPU);
         r.enable(JfrAiReport.SYS_PROP);
+        r.enable(JfrAiReport.JVM_INFO);
         r.start();
         return r;
     }

@@ -26,6 +26,7 @@ public final class JfrAiReport {
     static final String MONITOR = "jdk.JavaMonitorEnter";
     static final String CPU = "jdk.CPUInformation";
     static final String SYS_PROP = "jdk.InitialSystemProperty";
+    static final String JVM_INFO = "jdk.JVMInformation";
 
     /** One AI event that took at least the slow threshold, with JVM time that overlapped it. */
     public record SlowCall(String type, String name, String thread, Instant start, Duration duration,
@@ -53,6 +54,7 @@ public final class JfrAiReport {
     public static List<SlowCall> analyze(Path recording, Duration slow, int carriers) throws IOException {
         int hwThreads = 0;
         int parallelismProp = 0;
+        int jdkFeature = 0;
         List<RecordedEvent> ai = new ArrayList<>();
         List<RecordedEvent> gc = new ArrayList<>();
         List<RecordedEvent> perThread = new ArrayList<>();
@@ -64,12 +66,17 @@ public final class JfrAiReport {
                 gc.add(e);
             } else if (n.equals(PINNED) || n.equals(MONITOR)) {
                 perThread.add(e);
+            } else if (n.equals(JVM_INFO)) {
+                jdkFeature = feature(e.getString("jvmVersion"));
             } else if (n.equals(CPU)) {
                 hwThreads = e.getInt("hwThreads");
             } else if (n.equals(SYS_PROP) && "jdk.virtualThreadScheduler.parallelism".equals(e.getString("key"))) {
                 try { parallelismProp = Integer.parseInt(e.getString("value").trim()); } catch (NumberFormatException ignored) { }
             }
         }
+        if (jdkFeature == 0) jdkFeature = Runtime.version().feature();
+        // JDK 24+ (JEP 491): a virtual thread waiting to enter a monitor unmounts, so only real pinning holds a carrier.
+        boolean monitorWaitHoldsCarrier = jdkFeature < 24;
         int carrierCount = carriers > 0 ? carriers : parallelismProp > 0 ? parallelismProp : hwThreads > 0 ? hwThreads : Runtime.getRuntime().availableProcessors();
         List<SlowCall> out = new ArrayList<>();
         for (RecordedEvent call : ai) {
@@ -86,7 +93,7 @@ public final class JfrAiReport {
             }
             long starved = 0;
             if (call.getThread() != null && call.getThread().isVirtual()) {
-                starved = allCarriersPinned(call, perThread, carrierCount);
+                starved = allCarriersPinned(call, perThread, carrierCount, monitorWaitHoldsCarrier);
             }
             out.add(new SlowCall(type(call), name(call), threadName(call.getThread()), s, call.getDuration(),
                     Duration.ofNanos(gcNanos), Duration.ofNanos(pinnedNanos), Duration.ofNanos(lockNanos),
@@ -122,15 +129,16 @@ public final class JfrAiReport {
      * entering a monitor, which also holds the carrier before JDK 24), so this
      * virtual thread could not be scheduled even when its model answer had arrived.
      */
-    static long allCarriersPinned(RecordedEvent call, List<RecordedEvent> perThread, int carriers) {
+    static long allCarriersPinned(RecordedEvent call, List<RecordedEvent> perThread, int carriers,
+                                  boolean monitorWaitHoldsCarrier) {
         List<long[]> edges = new ArrayList<>();
         long s = nanos(call.getStartTime());
         long e = nanos(call.getEndTime());
         for (RecordedEvent t : perThread) {
-            // On JDK 21-23 a virtual thread holds its carrier while pinned and while waiting to enter a monitor.
+            // A pinned virtual thread holds its carrier. Before JDK 24 so does one waiting to enter a monitor.
             if (sameThread(call.getThread(), t.getThread())) continue;
             boolean holdsCarrier = t.getEventType().getName().equals(PINNED)
-                    || (t.getThread() != null && t.getThread().isVirtual());
+                    || (monitorWaitHoldsCarrier && t.getThread() != null && t.getThread().isVirtual());
             if (!holdsCarrier) continue;
             long ps = Math.max(s, nanos(t.getStartTime()));
             long pe = Math.min(e, nanos(t.getEndTime()));
@@ -149,6 +157,15 @@ public final class JfrAiReport {
             since = edge[0];
         }
         return total;
+    }
+
+    /** "OpenJDK 64-Bit Server VM (21.0.13+2) for linux..." or "25+36" to the feature number, 0 if unknown. */
+    static int feature(String jvmVersion) {
+        if (jvmVersion == null) return 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\((\\d+)[.+-]").matcher(jvmVersion);
+        if (m.find()) return Integer.parseInt(m.group(1));
+        m = java.util.regex.Pattern.compile("^(\\d+)(?:[.+-]|$)").matcher(jvmVersion.trim());
+        return m.find() ? Integer.parseInt(m.group(1)) : 0;
     }
 
     private static long nanos(Instant i) {
