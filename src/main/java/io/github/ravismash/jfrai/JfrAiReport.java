@@ -1,0 +1,201 @@
+package io.github.ravismash.jfrai;
+
+import jdk.jfr.consumer.RecordedEvent;
+import jdk.jfr.consumer.RecordedThread;
+import jdk.jfr.consumer.RecordingFile;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Reads a .jfr file and explains slow AI calls with what the JVM was doing at the same time:
+ * stop-the-world GC pauses, virtual thread pinning and lock waits on the calling thread.
+ *
+ * <pre>java -cp jfr-ai.jar io.github.ravismash.jfrai.JfrAiReport recording.jfr [slowMillis]</pre>
+ */
+public final class JfrAiReport {
+
+    static final String GC_PAUSE = "jdk.GCPhasePause";
+    static final String PINNED = "jdk.VirtualThreadPinned";
+    static final String MONITOR = "jdk.JavaMonitorEnter";
+    static final String CPU = "jdk.CPUInformation";
+    static final String SYS_PROP = "jdk.InitialSystemProperty";
+
+    /** One AI event that took at least the slow threshold, with JVM time that overlapped it. */
+    public record SlowCall(String type, String name, String thread, Instant start, Duration duration,
+                           Duration gcPause, Duration pinned, Duration lockWait, Duration carrierStarved) {
+
+        /** Share of the call explained by GC, pinning and lock waits, capped at 100%. */
+        public double jvmShare() {
+            long total = duration.toNanos();
+            if (total == 0) return 0;
+            long jvm = gcPause.toNanos() + pinned.toNanos() + lockWait.toNanos() + carrierStarved.toNanos();
+            return Math.min(1.0, (double) jvm / total);
+        }
+    }
+
+    private JfrAiReport() {}
+
+    public static List<SlowCall> analyze(Path recording, Duration slow) throws IOException {
+        return analyze(recording, slow, 0);
+    }
+
+    /**
+     * @param carriers number of carrier threads for virtual threads; 0 reads it from the recording
+     *                 (jdk.virtualThreadScheduler.parallelism, else the CPU count).
+     */
+    public static List<SlowCall> analyze(Path recording, Duration slow, int carriers) throws IOException {
+        int hwThreads = 0;
+        int parallelismProp = 0;
+        List<RecordedEvent> ai = new ArrayList<>();
+        List<RecordedEvent> gc = new ArrayList<>();
+        List<RecordedEvent> perThread = new ArrayList<>();
+        for (RecordedEvent e : RecordingFile.readAllEvents(recording)) {
+            String n = e.getEventType().getName();
+            if (n.equals(AiChatEvent.NAME) || n.equals(AiToolCallEvent.NAME) || n.equals(AiInvocationEvent.NAME)) {
+                if (e.getDuration().compareTo(slow) >= 0) ai.add(e);
+            } else if (n.equals(GC_PAUSE)) {
+                gc.add(e);
+            } else if (n.equals(PINNED) || n.equals(MONITOR)) {
+                perThread.add(e);
+            } else if (n.equals(CPU)) {
+                hwThreads = e.getInt("hwThreads");
+            } else if (n.equals(SYS_PROP) && "jdk.virtualThreadScheduler.parallelism".equals(e.getString("key"))) {
+                try { parallelismProp = Integer.parseInt(e.getString("value").trim()); } catch (NumberFormatException ignored) { }
+            }
+        }
+        int carrierCount = carriers > 0 ? carriers : parallelismProp > 0 ? parallelismProp : hwThreads > 0 ? hwThreads : Runtime.getRuntime().availableProcessors();
+        List<SlowCall> out = new ArrayList<>();
+        for (RecordedEvent call : ai) {
+            Instant s = call.getStartTime();
+            Instant end = call.getEndTime();
+            long gcNanos = 0;
+            for (RecordedEvent p : gc) gcNanos += overlap(s, end, p.getStartTime(), p.getEndTime());
+            long pinnedNanos = 0;
+            long lockNanos = 0;
+            for (RecordedEvent t : perThread) {
+                if (!sameThread(call.getThread(), t.getThread())) continue;
+                long o = overlap(s, end, t.getStartTime(), t.getEndTime());
+                if (t.getEventType().getName().equals(PINNED)) pinnedNanos += o; else lockNanos += o;
+            }
+            long starved = 0;
+            if (call.getThread() != null && call.getThread().isVirtual()) {
+                starved = allCarriersPinned(call, perThread, carrierCount);
+            }
+            out.add(new SlowCall(type(call), name(call), threadName(call.getThread()), s, call.getDuration(),
+                    Duration.ofNanos(gcNanos), Duration.ofNanos(pinnedNanos), Duration.ofNanos(lockNanos),
+                    Duration.ofNanos(starved)));
+        }
+        out.sort(Comparator.comparing(SlowCall::start));
+        return out;
+    }
+
+    public static String render(List<SlowCall> calls, Duration slow) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.ROOT, "Slow AI calls (>= %d ms): %d   (times in ms)%n", slow.toMillis(), calls.size()));
+        for (SlowCall c : calls) {
+            sb.append(String.format(Locale.ROOT,
+                    "%-10s %-22s %6d ms | gc-pause %4d | own-pinned %4d | lock-wait %4d | no-free-carrier %5d | jvm %3.0f%% [%s]%n",
+                    c.type(), shorten(c.name(), 22), c.duration().toMillis(), c.gcPause().toMillis(), c.pinned().toMillis(),
+                    c.lockWait().toMillis(), c.carrierStarved().toMillis(), c.jvmShare() * 100, c.thread()));
+        }
+        return sb.toString();
+    }
+
+    public static void main(String[] args) throws IOException {
+        if (args.length < 1) {
+            System.err.println("usage: JfrAiReport <recording.jfr> [slowMillis]");
+            System.exit(2);
+        }
+        Duration slow = Duration.ofMillis(args.length > 1 ? Long.parseLong(args[1]) : 500);
+        System.out.print(render(analyze(Path.of(args[0]), slow), slow));
+    }
+
+    /**
+     * Time inside the call when other virtual threads held every carrier (pinned, or blocked
+     * entering a monitor, which also holds the carrier before JDK 24), so this
+     * virtual thread could not be scheduled even when its model answer had arrived.
+     */
+    static long allCarriersPinned(RecordedEvent call, List<RecordedEvent> perThread, int carriers) {
+        List<long[]> edges = new ArrayList<>();
+        long s = nanos(call.getStartTime());
+        long e = nanos(call.getEndTime());
+        for (RecordedEvent t : perThread) {
+            // On JDK 21-23 a virtual thread holds its carrier while pinned and while waiting to enter a monitor.
+            if (sameThread(call.getThread(), t.getThread())) continue;
+            boolean holdsCarrier = t.getEventType().getName().equals(PINNED)
+                    || (t.getThread() != null && t.getThread().isVirtual());
+            if (!holdsCarrier) continue;
+            long ps = Math.max(s, nanos(t.getStartTime()));
+            long pe = Math.min(e, nanos(t.getEndTime()));
+            if (pe > ps) {
+                edges.add(new long[] {ps, 1});
+                edges.add(new long[] {pe, -1});
+            }
+        }
+        edges.sort((a, b) -> a[0] != b[0] ? Long.compare(a[0], b[0]) : Long.compare(a[1], b[1]));
+        long total = 0;
+        int active = 0;
+        long since = 0;
+        for (long[] edge : edges) {
+            if (active >= carriers) total += edge[0] - since;
+            active += (int) edge[1];
+            since = edge[0];
+        }
+        return total;
+    }
+
+    private static long nanos(Instant i) {
+        return i.getEpochSecond() * 1_000_000_000L + i.getNano();
+    }
+
+    private static String shorten(String s, int max) {
+        if (s.length() <= max) return s;
+        int dot = s.lastIndexOf('$');
+        String tail = dot >= 0 ? s.substring(dot + 1) : s;
+        return tail.length() <= max ? tail : tail.substring(tail.length() - max);
+    }
+
+    static long overlap(Instant aStart, Instant aEnd, Instant bStart, Instant bEnd) {
+        Instant from = aStart.isAfter(bStart) ? aStart : bStart;
+        Instant to = aEnd.isBefore(bEnd) ? aEnd : bEnd;
+        return to.isAfter(from) ? Duration.between(from, to).toNanos() : 0;
+    }
+
+    private static boolean sameThread(RecordedThread a, RecordedThread b) {
+        return a != null && b != null && a.getJavaThreadId() == b.getJavaThreadId();
+    }
+
+    private static String threadName(RecordedThread t) {
+        if (t == null) return "?";
+        String n = t.getJavaName();
+        return (n == null || n.isEmpty()) ? (t.isVirtual() ? "virtual-" + t.getJavaThreadId() : "thread-" + t.getJavaThreadId()) : n;
+    }
+
+    private static String type(RecordedEvent e) {
+        return switch (e.getEventType().getName()) {
+            case AiChatEvent.NAME -> "chat";
+            case AiToolCallEvent.NAME -> "tool";
+            default -> "invocation";
+        };
+    }
+
+    private static String name(RecordedEvent e) {
+        return switch (e.getEventType().getName()) {
+            case AiChatEvent.NAME -> orDash(e.getString("responseModel"), e.getString("requestedModel"));
+            case AiToolCallEvent.NAME -> orDash(e.getString("tool"), null);
+            default -> orDash(e.getString("service"), null) + "." + orDash(e.getString("method"), null);
+        };
+    }
+
+    private static String orDash(String a, String b) {
+        if (a != null) return a;
+        return b != null ? b : "-";
+    }
+}
