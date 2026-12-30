@@ -60,7 +60,10 @@ java -cp jfr-ai.jar:<langchain4j jars> io.github.ravismash.jfrai.JfrAiReport app
 
 For each AI event slower than the threshold it adds up the JVM time that overlapped it:
 
-- **gc-pause**: stop-the-world GC pauses (`jdk.GCPhasePause`)
+- **gc-pause**: stop-the-world GC pauses (`jdk.GCPhasePause`). With `JfrHttpClientBuilder`, a pause that falls
+  inside the call's HTTP exchange isn't counted: the thread was only waiting for the provider, so the pause
+  didn't slow it. A pause that ends after the reply arrived can still delay the call a little; that part shows
+  up as network time.
 - **own-pinned**: the calling virtual thread was pinned (`jdk.VirtualThreadPinned`)
 - **lock-wait**: the calling thread waited to enter a monitor (`jdk.JavaMonitorEnter`)
 - **no-free-carrier**: other virtual threads held every carrier thread, so this one couldn't run.

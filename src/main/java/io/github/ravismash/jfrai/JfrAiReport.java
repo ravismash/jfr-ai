@@ -118,8 +118,6 @@ public final class JfrAiReport {
         for (RecordedEvent call : ai) {
             Instant s = call.getStartTime();
             Instant end = call.getEndTime();
-            long gcNanos = 0;
-            for (RecordedEvent p : gc) gcNanos += overlap(s, end, p.getStartTime(), p.getEndTime());
             long pinnedNanos = 0;
             long lockNanos = 0;
             for (RecordedEvent t : perThread) {
@@ -127,6 +125,7 @@ public final class JfrAiReport {
                 long o = overlap(s, end, t.getStartTime(), t.getEndTime());
                 if (t.getEventType().getName().equals(PINNED)) pinnedNanos += o; else lockNanos += o;
             }
+            List<Instant[]> httpWaits = new ArrayList<>();
             long httpNanos = 0;
             long providerNanos = 0;
             boolean providerKnown = false;
@@ -135,6 +134,7 @@ public final class JfrAiReport {
                 long o = overlap(s, end, h.getStartTime(), h.getEndTime());
                 if (o == 0) continue;
                 httpNanos += o;
+                httpWaits.add(new Instant[] {later(s, h.getStartTime()), earlier(end, h.getEndTime())});
                 long processingMs = h.getLong("providerProcessing");
                 long total = h.getDuration().toNanos();
                 if (processingMs >= 0 && total > 0) {
@@ -143,6 +143,15 @@ public final class JfrAiReport {
                     long processing = Math.min(total, processingMs * 1_000_000L);
                     providerNanos += (long) ((double) processing * o / total);
                 }
+            }
+            // A GC pause while the thread only waits for the provider's reply does not slow the call,
+            // so count only the part of each pause that falls outside the call's HTTP exchanges.
+            long gcNanos = 0;
+            for (RecordedEvent p : gc) {
+                long o = overlap(s, end, p.getStartTime(), p.getEndTime());
+                if (o == 0) continue;
+                for (Instant[] w : httpWaits) o -= overlap(w[0], w[1], p.getStartTime(), p.getEndTime());
+                gcNanos += Math.max(0, o);
             }
             long starved = 0;
             if (call.getThread() != null && call.getThread().isVirtual()) {
@@ -239,6 +248,14 @@ public final class JfrAiReport {
         int dot = s.lastIndexOf('$');
         String tail = dot >= 0 ? s.substring(dot + 1) : s;
         return tail.length() <= max ? tail : tail.substring(tail.length() - max);
+    }
+
+    private static Instant later(Instant a, Instant b) {
+        return a.isAfter(b) ? a : b;
+    }
+
+    private static Instant earlier(Instant a, Instant b) {
+        return a.isBefore(b) ? a : b;
     }
 
     static long overlap(Instant aStart, Instant aEnd, Instant bStart, Instant bEnd) {

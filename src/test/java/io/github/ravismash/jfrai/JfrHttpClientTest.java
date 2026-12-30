@@ -119,6 +119,36 @@ class JfrHttpClientTest {
         assertTrue(text.contains("provider   200"), text);
     }
 
+    /** Runs one call (400 ms HTTP wait, then 300 ms client-side work) and forces a GC after {@code gcAtMillis}. */
+    private JfrAiReport.SlowCall callWithGcAt(long gcAtMillis, String name) throws Exception {
+        HttpClient client = JfrHttpClient.wrap(new FakeHttpClient(400, 350L));
+        ChatModel model = new HttpChatModel(client, 300, new JfrChatModelListener());
+        Recording r = Recordings.start();
+        Thread caller = new Thread(() -> model.chat("hello"), "gc-caller");
+        caller.start();
+        Thread.sleep(gcAtMillis);
+        System.gc();
+        caller.join();
+        Path file = Recordings.stop(r, dir, name);
+        assertFalse(Recordings.read(file, JfrAiReport.GC_PAUSE).isEmpty(), "System.gc() should record a pause");
+        return JfrAiReport.analyze(file, Duration.ofMillis(500)).get(0);
+    }
+
+    @Test
+    void gcPauseWhileWaitingForTheProviderIsNotBlamed() throws Exception {
+        JfrAiReport.SlowCall c = callWithGcAt(150, "gc-inside.jfr");
+        assertTrue(c.hasHttp());
+        assertEquals(Duration.ZERO, c.gcPause(), "the thread was only waiting for the reply");
+    }
+
+    @Test
+    void gcPauseDuringClientSideWorkIsBlamed() throws Exception {
+        JfrAiReport.SlowCall c = callWithGcAt(550, "gc-outside.jfr");
+        assertTrue(c.hasHttp());
+        assertTrue(c.gcPause().toNanos() > 0, "pause during parsing delays the call, got " + c.gcPause());
+        assertTrue(c.gcPause().compareTo(c.outsideHttp()) <= 0, "GC can only explain time outside HTTP");
+    }
+
     @Test
     void callWithoutWrappedClientHasNoHttpBreakdown() throws Exception {
         FakeChatModel model = new FakeChatModel(250, new JfrChatModelListener());
