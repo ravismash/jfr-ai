@@ -39,6 +39,10 @@ jfr print --events ai.ChatCall app.jfr
 
 Or open `app.jfr` in JDK Mission Control. The events are under the **AI** category.
 
+## Use with Quarkus LangChain4j
+
+Add `jfr-ai-quarkus` and the events are recorded with no code changes. See [quarkus/README.md](quarkus/README.md).
+
 ## Events
 
 | Event | What | Duration |
@@ -101,6 +105,38 @@ invocation SupportBot.answer        1982 ms | gc-pause  100 | own-pinned  120 | 
 ```
 
 Run it yourself: `Demo` in the tests.
+
+## A measured example: an old JDBC driver in a tool
+
+A reproduction, not a production incident. Code: [examples/pinning-jdbc](examples/pinning-jdbc).
+
+A LangChain4j assistant on virtual threads has one tool, `orderStatus`, that queries PostgreSQL over JDBC. The
+query takes 300 ms (`pg_sleep` stands in for a slow query). The model is llama3.1:8b on Ollama with 4 parallel
+slots (OpenAI-compatible API), and it calls the tool on every request. JDK 21, 24 requests, 8 at a time.
+pgjdbc 42.5.x reads the socket inside `synchronized`, so on JDK 21 the tool pins its carrier while it waits for
+the database. 42.7.x uses `ReentrantLock` and doesn't pin.
+
+What jfr-ai showed:
+
+- Every tool call on 42.5.6 pinned for about 300 ms (`own-pinned`, 24 `jdk.VirtualThreadPinned` events per run).
+  0 on 42.7.4, and 0 on JDK 24 (JEP 491).
+- With 2 carrier threads (`-Djdk.virtualThreadScheduler.parallelism=2`, like a 2-vCPU container), 12 of the 24
+  requests waited about 300 ms for a free carrier, the same in 3 runs:
+
+```
+invocation Assistant.answer         9750 ms | gc-pause    0 | own-pinned  300 | lock-wait    0 | no-free-carrier   301 | jvm   6% [virtual-43]
+                                            | http  9139 | outside-http   611
+```
+
+  With 42.7.4, or with 42.5.6 on JDK 24, no request waited, and outside-http stayed at about 310-340 ms.
+- With the default carriers (10 on this Mac), no request waited and the old driver cost nothing measurable.
+  The pinning was there; it just didn't matter.
+
+What jfr-ai can't show: the biggest latency swings in these runs came from Ollama itself. A freshly started
+server answered its first batch about 2 s slower, and each later run got faster as its prompt cache warmed up
+(prompt tokens evaluated per request fell from 44 to 9). That time is inside the HTTP wait. A first comparison
+that always ran the old driver first made the old driver look about 1 s slower per call; running the drivers in
+alternating order removed that gap. So alternate the order, and warm the server, before you compare runs.
 
 ## Limits (prototype)
 
